@@ -34,7 +34,8 @@ impl Client {
     // TODO: properly handle errors, do not unwrap
     pub fn new(config: ClientConfig, transfer: bool) -> Self {
         // Set up the reqwest client
-        let mut builder = ReqwestClientBuilder::new();
+        let mut builder =
+            ReqwestClientBuilder::new().user_agent(concat!("ffsend/", env!("CARGO_PKG_VERSION")));
         match config.timeout {
             Some(timeout) if !transfer => builder = builder.timeout(timeout),
             _ => {}

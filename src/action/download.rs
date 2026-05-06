@@ -1,6 +1,7 @@
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{create_dir_all, File};
 use std::io::{self, Error as IoError, Read, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use reqwest::{blocking::Response, header::AUTHORIZATION};
@@ -13,6 +14,7 @@ use crate::api::Version;
 use crate::client::Client;
 use crate::crypto::key_set::KeySet;
 use crate::crypto::sig::signature_encoded;
+use crate::file::metadata::ManifestFile;
 use crate::file::remote_file::RemoteFile;
 #[cfg(feature = "send3")]
 use crate::pipe::crypto::EceCrypt;
@@ -93,23 +95,30 @@ impl<'a> Download<'a> {
             key.set_nonce(nonce);
         }
 
-        // Decide what actual file target to use
-        let path = self.decide_path(metadata.metadata().name());
-        let path_str = path.to_str().unwrap_or("?").to_owned();
-
-        // Open the file we will write to
-        // TODO: this should become a temporary file first
-        // TODO: use the uploaded file name as default
-        let out = File::create(path)
-            .map_err(|err| Error::File(path_str.clone(), FileError::Create(err)))?;
-
         // Create the file reader for downloading
         let (reader, len) = self.create_file_reader(&key, &metadata, &client)?;
+
+        let out: Box<dyn Write> = if let Some(parts) = self.multi_file_parts(&metadata)? {
+            let dir = self.decide_multi_file_dir(metadata.metadata().name())?;
+            Box::new(SplitFileWriter::new(dir, &parts)?)
+        } else {
+            // Decide what actual file target to use
+            let path = self.decide_path(metadata.metadata().name());
+            let path_str = path.to_str().unwrap_or("?").to_owned();
+
+            // Open the file we will write to
+            // TODO: this should become a temporary file first
+            // TODO: use the uploaded file name as default
+            Box::new(
+                File::create(path)
+                    .map_err(|err| Error::File(path_str.clone(), FileError::Create(err)))?,
+            )
+        };
 
         // Create the file writer
         let writer = self
             .create_writer(out, len, &key, reporter.clone())
-            .map_err(|err| Error::File(path_str.clone(), err))?;
+            .map_err(|err| Error::File(metadata.metadata().name().to_owned(), err))?;
 
         // Download the file
         self.download(reader, writer, len, reporter)?;
@@ -118,6 +127,48 @@ impl<'a> Download<'a> {
         // TODO: return the new remote state (does it still exist remote)
 
         Ok(())
+    }
+
+    /// Get the manifest-backed parts for a multi-file Send v3 share.
+    fn multi_file_parts(
+        &self,
+        metadata: &MetadataResponse,
+    ) -> Result<Option<Vec<DownloadPart>>, Error> {
+        let manifest_files = metadata.metadata().manifest_files();
+        if manifest_files.len() <= 1 {
+            return Ok(None);
+        }
+
+        let mut total = 0u64;
+        let mut parts = Vec::with_capacity(manifest_files.len());
+        for file in manifest_files {
+            total = total
+                .checked_add(file.size())
+                .ok_or_else(|| Error::Manifest("manifest file sizes overflowed".to_owned()))?;
+            parts.push(DownloadPart::from_manifest_file(file));
+        }
+
+        if total != metadata.size() {
+            return Err(Error::Manifest(format!(
+                "manifest file sizes ({}) do not match download size ({})",
+                total,
+                metadata.size()
+            )));
+        }
+
+        Ok(Some(parts))
+    }
+
+    /// Decide which directory receives files from a multi-file share.
+    fn decide_multi_file_dir(&self, name_hint: &str) -> Result<PathBuf, Error> {
+        let dir = if self.target.is_dir() {
+            self.target.join(safe_manifest_path(name_hint)?)
+        } else {
+            self.target.clone()
+        };
+        let dir_str = dir.to_str().unwrap_or("?").to_owned();
+        create_dir_all(&dir).map_err(|err| Error::File(dir_str, FileError::Create(err)))?;
+        Ok(dir)
     }
 
     /// Decide what path we will download the file to.
@@ -188,24 +239,24 @@ impl<'a> Download<'a> {
     /// decrypted data to the given file.
     fn create_writer(
         &self,
-        file: File,
+        file: Box<dyn Write>,
         len: u64,
         key: &KeySet,
         reporter: Option<Arc<Mutex<dyn ProgressReporter>>>,
-    ) -> Result<impl Write, FileError> {
+    ) -> Result<Box<dyn Write>, FileError> {
         // Build the decrypting file writer for the selected server API version
         let writer: Box<dyn Write> = match self.version {
             #[cfg(feature = "send2")]
             Version::V2 => {
                 let decrypt = GcmCrypt::decrypt(len as usize, key.file_key().unwrap(), key.nonce());
-                let writer = decrypt.writer(Box::new(file));
+                let writer = decrypt.writer(file);
                 Box::new(writer)
             }
             #[cfg(feature = "send3")]
             Version::V3 => {
                 let ikm = key.secret().to_vec();
                 let decrypt = EceCrypt::decrypt(len as usize, ikm);
-                let writer = decrypt.writer(Box::new(file));
+                let writer = decrypt.writer(file);
                 Box::new(writer)
             }
         };
@@ -214,7 +265,7 @@ impl<'a> Download<'a> {
         let progress = ProgressPipe::zero(len as u64, reporter);
         let writer = progress.writer(writer);
 
-        Ok(writer)
+        Ok(Box::new(writer))
     }
 
     /// Download the file from the reader, and write it to the writer.
@@ -254,6 +305,196 @@ impl<'a> Download<'a> {
     }
 }
 
+struct DownloadPart {
+    name: String,
+    size: u64,
+}
+
+impl DownloadPart {
+    fn from_manifest_file(file: &ManifestFile) -> Self {
+        Self {
+            name: file.name().to_owned(),
+            size: file.size(),
+        }
+    }
+}
+
+struct SplitFile {
+    file: File,
+    remaining: u64,
+}
+
+struct SplitFileWriter {
+    files: Vec<SplitFile>,
+    index: usize,
+}
+
+impl SplitFileWriter {
+    fn new(root: PathBuf, parts: &[DownloadPart]) -> Result<Self, Error> {
+        let mut seen = HashSet::new();
+        let mut files = Vec::with_capacity(parts.len());
+        for part in parts {
+            let rel = safe_manifest_path(&part.name)?;
+            if !seen.insert(rel.clone()) {
+                return Err(Error::Manifest(format!(
+                    "duplicate manifest file path '{}'",
+                    rel.to_string_lossy()
+                )));
+            }
+
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                let parent_str = parent.to_str().unwrap_or("?").to_owned();
+                create_dir_all(parent)
+                    .map_err(|err| Error::File(parent_str, FileError::Create(err)))?;
+            }
+
+            let path_str = path.to_str().unwrap_or("?").to_owned();
+            let file =
+                File::create(path).map_err(|err| Error::File(path_str, FileError::Create(err)))?;
+            files.push(SplitFile {
+                file,
+                remaining: part.size,
+            });
+        }
+
+        Ok(Self { files, index: 0 })
+    }
+}
+
+impl Write for SplitFileWriter {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let original_len = buf.len();
+        while !buf.is_empty() {
+            while self
+                .files
+                .get(self.index)
+                .map(|file| file.remaining == 0)
+                .unwrap_or(false)
+            {
+                self.index += 1;
+            }
+
+            let current = self.files.get_mut(self.index).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "download exceeded manifest file sizes",
+                )
+            })?;
+
+            let limit = current.remaining.min(buf.len() as u64) as usize;
+            let written = current.file.write(&buf[..limit])?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write manifest file part",
+                ));
+            }
+            current.remaining -= written as u64;
+            buf = &buf[written..];
+        }
+
+        Ok(original_len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        for file in &mut self.files {
+            file.file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn safe_manifest_path(name: &str) -> Result<PathBuf, Error> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Err(Error::Manifest(format!(
+            "manifest file path '{}' must be relative",
+            name
+        )));
+    }
+
+    let mut safe = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => safe.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::Manifest(format!(
+                    "manifest file path '{}' contains unsafe components",
+                    name
+                )))
+            }
+        }
+    }
+
+    if safe.as_os_str().is_empty() {
+        return Err(Error::Manifest("manifest file path is empty".to_owned()));
+    }
+
+    Ok(safe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn split_file_writer_writes_manifest_parts() {
+        let root = temp_dir("ffsend-split-parts");
+        let parts = vec![
+            DownloadPart {
+                name: "first.txt".to_owned(),
+                size: 5,
+            },
+            DownloadPart {
+                name: "nested/second.txt".to_owned(),
+                size: 5,
+            },
+            DownloadPart {
+                name: "third.txt".to_owned(),
+                size: 1,
+            },
+        ];
+
+        let mut writer = SplitFileWriter::new(root.clone(), &parts).unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.write_all(b"world!").unwrap();
+        writer.flush().unwrap();
+
+        assert_eq!(std::fs::read(root.join("first.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(root.join("nested").join("second.txt")).unwrap(),
+            b"world"
+        );
+        assert_eq!(std::fs::read(root.join("third.txt")).unwrap(), b"!");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn safe_manifest_path_rejects_traversal() {
+        assert!(safe_manifest_path("../secret.txt").is_err());
+        assert!(safe_manifest_path("/secret.txt").is_err());
+        assert!(safe_manifest_path("").is_err());
+        assert_eq!(
+            safe_manifest_path("./logs/proxy.log").unwrap(),
+            PathBuf::from("logs/proxy.log")
+        );
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), nonce));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     /// An error occurred while fetching the metadata of the file.
@@ -283,6 +524,10 @@ pub enum Error {
     // TODO: show what file this is about
     #[error("couldn't use the target file at '{}'", _0)]
     File(String, #[source] FileError),
+
+    /// The Send v3 metadata manifest could not be used safely.
+    #[error("invalid file manifest: {}", _0)]
+    Manifest(String),
 }
 
 #[derive(Error, Debug)]

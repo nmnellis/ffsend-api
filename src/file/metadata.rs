@@ -119,6 +119,21 @@ impl Metadata {
         }
     }
 
+    /// Get the share manifest if set (`>= Send v3`).
+    pub fn manifest(&self) -> Option<&Manifest> {
+        match self {
+            Metadata::V2 { .. } => None,
+            Metadata::V3 { manifest, .. } => Some(manifest),
+        }
+    }
+
+    /// Get the files listed in the Send v3 share manifest.
+    pub fn manifest_files(&self) -> &[ManifestFile] {
+        self.manifest()
+            .map(|manifest| manifest.files())
+            .unwrap_or(&[])
+    }
+
     /**
      * Check whether this MIME type is recognized as supported archive type.
      * `true` is returned if it's an archive, `false` if not.
@@ -145,6 +160,11 @@ impl Manifest {
     pub fn from_file(name: String, mime: String, size: u64) -> Self {
         Self::from(vec![ManifestFile::from(name, mime, size)])
     }
+
+    /// Get the files part of this share.
+    pub fn files(&self) -> &[ManifestFile] {
+        &self.files
+    }
 }
 
 /// Metadata manifest file, used in Send v3.
@@ -166,5 +186,20 @@ impl ManifestFile {
     /// Construct a new manifest file.
     pub fn from(name: String, mime: String, size: u64) -> Self {
         ManifestFile { name, mime, size }
+    }
+
+    /// Get the file name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Get the file MIME type.
+    pub fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    /// Get the file size.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 }
